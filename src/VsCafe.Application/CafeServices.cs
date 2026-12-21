@@ -1,0 +1,408 @@
+using System.Security.Claims;
+using System.Text;
+using Microsoft.EntityFrameworkCore;
+using VsCafe.Domain;
+
+namespace VsCafe.Application;
+
+public sealed class AppException(int statusCode, string message) : Exception(message)
+{
+    public int StatusCode { get; } = statusCode;
+    public static AppException NotFound(string message) => new(404, message);
+    public static AppException BadRequest(string message) => new(400, message);
+    public static AppException Forbidden(string message = "You are not allowed to access this resource.") => new(403, message);
+    public static AppException Conflict(string message) => new(409, message);
+    public static AppException Unauthorized(string message = "Invalid credentials.") => new(401, message);
+}
+
+public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswordService passwords, IOrderNotifier notifier)
+{
+    public async Task<CafeDetails> GetCafeAsync(string slug, CancellationToken ct)
+    {
+        var cafe = await db.Cafes.AsNoTracking().SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        return Details(cafe);
+    }
+
+    public async Task<MenuDto> GetMenuAsync(string slug, CancellationToken ct)
+    {
+        var cafe = await db.Cafes.AsNoTracking().SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        var categories = await db.Categories.AsNoTracking().Where(x => x.CafeId == cafe.Id)
+            .OrderBy(x => x.SortOrder).ThenBy(x => x.Name)
+            .Select(x => new MenuCategoryDto(x.Id, x.Name, db.MenuItems.AsNoTracking()
+                .Where(m => m.CategoryId == x.Id && m.CafeId == cafe.Id)
+                .OrderBy(m => m.Name).Select(m => new MenuItemDto(m.Id, m.Name, m.Description, m.Price, m.ImageUrl, m.IsAvailable)).ToList()))
+            .ToListAsync(ct);
+        return new MenuDto(categories);
+    }
+
+    public async Task<TableContext> GetTableAsync(string slug, string tableCode, CancellationToken ct)
+    {
+        var table = await db.Tables.AsNoTracking().Include(x => x.Cafe)
+            .SingleOrDefaultAsync(x => x.Code == tableCode && x.IsActive && x.Cafe.Slug == slug && x.Cafe.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe table not found.");
+        return new TableContext(table.CafeId, slug, table.Code, table.Number);
+    }
+
+    public async Task<CafeHelpResponse> GetHelpAsync(string slug, CancellationToken ct)
+    {
+        var cafe = await db.Cafes.AsNoTracking().SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        var answers = await db.HelpArticles.AsNoTracking().Where(x => x.CafeId == cafe.Id && x.IsPublished)
+            .OrderBy(x => x.SortOrder).ThenBy(x => x.Question)
+            .Select(x => new HelpAnswer(x.Question, x.Answer)).ToListAsync(ct);
+        return new CafeHelpResponse(cafe.Name, answers);
+    }
+
+    public async Task<HelpArticle> AddHelpArticleAsync(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Question) || string.IsNullOrWhiteSpace(request.Answer))
+            throw AppException.BadRequest("Question and answer are required.");
+        if (!await db.Cafes.AnyAsync(x => x.Id == cafeId, ct)) throw AppException.NotFound("Cafe not found.");
+        var article = new HelpArticle { CafeId = cafeId, Question = request.Question.Trim(), Answer = request.Answer.Trim(), IsPublished = request.IsPublished, SortOrder = request.SortOrder };
+        db.HelpArticles.Add(article);
+        await db.SaveChangesAsync(ct);
+        return article;
+    }
+
+    public async Task<OrderDto> CreateOrderAsync(string slug, CreateOrderRequest request, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.CustomerName) || request.CustomerName.Length > 120)
+            throw AppException.BadRequest("Customer name is required and must be at most 120 characters.");
+        if (request.Items is null || request.Items.Count == 0 || request.Items.Count > 50 || request.Items.Any(x => x.Quantity is < 1 or > 99))
+            throw AppException.BadRequest("An order must contain 1-50 items, each with a quantity from 1 to 99.");
+        var cafe = await db.Cafes.SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        var table = await db.Tables.SingleOrDefaultAsync(x => x.CafeId == cafe.Id && x.Code == request.TableCode && x.IsActive, ct)
+            ?? throw AppException.BadRequest("The table code is invalid for this cafe.");
+        var itemIds = request.Items.Select(x => x.MenuItemId).Distinct().ToList();
+        var menuItems = await db.MenuItems.AsNoTracking().Where(x => x.CafeId == cafe.Id && itemIds.Contains(x.Id) && x.IsAvailable).ToDictionaryAsync(x => x.Id, ct);
+        if (menuItems.Count != itemIds.Count) throw AppException.BadRequest("One or more items are unavailable.");
+
+        var lines = request.Items.Select(x =>
+        {
+            var item = menuItems[x.MenuItemId];
+            return new OrderLine { MenuItemId = item.Id, Name = item.Name, Quantity = x.Quantity, UnitPrice = item.Price, LineTotal = item.Price * x.Quantity };
+        }).ToList();
+        var order = new CafeOrder
+        {
+            CafeId = cafe.Id, TableId = table.Id, TableNumber = table.Number, CustomerName = request.CustomerName.Trim(),
+            CustomerPhone = request.CustomerPhone?.Trim(), OrderNumber = CreateOrderNumber(), Notes = request.Notes?.Trim(),
+            Subtotal = lines.Sum(x => x.LineTotal), Total = lines.Sum(x => x.LineTotal), Items = lines
+        };
+        var sub = principal.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? principal.FindFirst("sub")?.Value;
+        if (principal.IsInRole(nameof(UserRole.Customer)) && Guid.TryParse(sub, out var customerId))
+            order.CustomerUserId = customerId;
+        await db.ExecuteInTransactionAsync(async token =>
+        {
+            db.Orders.Add(order);
+            await db.SaveChangesAsync(token);
+        }, ct);
+        string? guestToken = null;
+        DateTimeOffset? guestExpiresAt = null;
+        if (order.CustomerUserId is null)
+        {
+            var guest = tokens.CreateGuestToken(cafe.Id, order.Id);
+            guestToken = guest.Token;
+            guestExpiresAt = guest.ExpiresAt;
+        }
+        return Map(order, guestToken, guestExpiresAt);
+    }
+
+    public async Task<OrderDto> GetOrderAsync(Guid id, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        var order = await db.Orders.AsNoTracking().Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw AppException.NotFound("Order not found.");
+        EnsureCanRead(order, principal);
+        return Map(order);
+    }
+
+    public async Task<IReadOnlyList<OrderDto>> GetMyOrdersAsync(ClaimsPrincipal principal, CancellationToken ct)
+    {
+        var userId = ReadGuidClaim(principal, ClaimTypes.NameIdentifier, "sub");
+        if (userId is null) throw AppException.Unauthorized();
+        var orders = await db.Orders.AsNoTracking().Include(x => x.Items)
+            .Where(x => x.CustomerUserId == userId).OrderByDescending(x => x.CreatedAt).Take(100).ToListAsync(ct);
+        return orders.Select(order => Map(order)).ToList();
+    }
+
+    public async Task<LoginResponse> LoginAsync(LoginRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrEmpty(request.Password)) throw AppException.Unauthorized();
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Email == request.Email.Trim().ToLowerInvariant() && x.IsActive, ct);
+        if (user is null || !passwords.Verify(request.Password, user.PasswordHash)) throw AppException.Unauthorized();
+        var token = tokens.CreateUserToken(user);
+        return new LoginResponse(token.Token, token.ExpiresAt, user.Role.ToString(), user.CafeId, user.DisplayName);
+    }
+
+    public async Task<LoginResponse> RegisterCustomerAsync(CreateCustomerRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrWhiteSpace(request.Password))
+            throw AppException.BadRequest("Email, display name, and password are required.");
+        var email = request.Email.Trim().ToLowerInvariant();
+        if (!System.Net.Mail.MailAddress.TryCreate(email, out _) ||
+            string.IsNullOrWhiteSpace(request.DisplayName) || request.Password.Length < 12)
+            throw AppException.BadRequest("Enter a valid email and display name; passwords must be at least 12 characters.");
+        if (await db.Users.AnyAsync(x => x.Email == email, ct)) throw AppException.Conflict("An account with this email already exists.");
+        var user = new CafeUser
+        {
+            Email = email,
+            DisplayName = request.DisplayName.Trim(),
+            PasswordHash = passwords.Hash(request.Password),
+            Role = UserRole.Customer
+        };
+        db.Users.Add(user);
+        await db.SaveChangesAsync(ct);
+        var token = tokens.CreateUserToken(user);
+        return new LoginResponse(token.Token, token.ExpiresAt, user.Role.ToString(), user.CafeId, user.DisplayName);
+    }
+
+    public async Task<IReadOnlyList<CafeSummary>> GetCafesAsync(CancellationToken ct) =>
+        await db.Cafes.AsNoTracking().OrderBy(x => x.Name).Select(x => new CafeSummary(x.Id, x.Slug, x.Name, x.Currency, x.TimeZone, x.IsActive)).ToListAsync(ct);
+
+    public async Task<CafeSummary> CreateCafeAsync(CreateCafeRequest request, CancellationToken ct)
+    {
+        ValidateCafe(request.Name, request.Currency, request.TimeZone);
+        var baseSlug = Slugify(request.Name);
+        if (baseSlug.Length == 0) throw AppException.BadRequest("Cafe name must include letters or numbers.");
+        var slug = baseSlug;
+        for (var index = 2; await db.Cafes.AnyAsync(x => x.Slug == slug, ct); index++) slug = $"{baseSlug}-{index}";
+        var cafe = new Cafe { Name = request.Name.Trim(), Currency = request.Currency.Trim().ToUpperInvariant(), TimeZone = request.TimeZone.Trim(), Slug = slug };
+        db.Cafes.Add(cafe);
+        await db.SaveChangesAsync(ct);
+        return Summary(cafe);
+    }
+
+    public async Task<CafeDetails> UpdateCafeAsync(Guid cafeId, UpdateCafeRequest request, CancellationToken ct)
+    {
+        ValidateCafe(request.Name, request.Currency, request.TimeZone);
+        var cafe = await db.Cafes.SingleOrDefaultAsync(x => x.Id == cafeId, ct) ?? throw AppException.NotFound("Cafe not found.");
+        cafe.Name = request.Name.Trim();
+        cafe.Currency = request.Currency.Trim().ToUpperInvariant();
+        cafe.TimeZone = request.TimeZone.Trim();
+        cafe.Description = request.Description?.Trim();
+        cafe.LogoUrl = request.LogoUrl?.Trim();
+        cafe.CoverImageUrl = request.CoverImageUrl?.Trim();
+        cafe.PromotionalText = request.PromotionalText?.Trim();
+        cafe.IsActive = request.IsActive;
+        await db.SaveChangesAsync(ct);
+        return Details(cafe);
+    }
+
+    public async Task<CafeDetails> GetCafeSettingsAsync(Guid cafeId, CancellationToken ct)
+    {
+        var cafe = await db.Cafes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == cafeId, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        return Details(cafe);
+    }
+
+    public async Task<CafeTableDto> AddTableAsync(Guid cafeId, CreateTableRequest request, CancellationToken ct)
+    {
+        if (request.Number < 1 || string.IsNullOrWhiteSpace(request.Code) || request.Code.Trim().Length > 80)
+            throw AppException.BadRequest("Table number and code are required; codes must be at most 80 characters.");
+        if (!await db.Cafes.AnyAsync(x => x.Id == cafeId, ct)) throw AppException.NotFound("Cafe not found.");
+        var code = request.Code.Trim();
+        if (await db.Tables.AnyAsync(x => x.CafeId == cafeId && (x.Code == code || x.Number == request.Number), ct))
+            throw AppException.Conflict("Table code and number must each be unique within a cafe.");
+        var table = new CafeTable { CafeId = cafeId, Code = code, Number = request.Number };
+        db.Tables.Add(table);
+        await db.SaveChangesAsync(ct);
+        return new CafeTableDto(table.Id, table.CafeId, table.Code, table.Number, table.IsActive);
+    }
+
+    public async Task<IReadOnlyList<CafeTableDto>> GetCafeTablesAsync(Guid cafeId, CancellationToken ct)
+    {
+        if (!await db.Cafes.AsNoTracking().AnyAsync(x => x.Id == cafeId, ct))
+            throw AppException.NotFound("Cafe not found.");
+        return await db.Tables.AsNoTracking().Where(x => x.CafeId == cafeId)
+            .OrderBy(x => x.Number)
+            .Select(x => new CafeTableDto(x.Id, x.CafeId, x.Code, x.Number, x.IsActive))
+            .ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<CafeTableDto>> GetManagerTablesAsync(ClaimsPrincipal principal, CancellationToken ct)
+    {
+        var cafeId = ReadGuidClaim(principal, "cafeId") ?? throw AppException.Forbidden();
+        return await GetCafeTablesAsync(cafeId, ct);
+    }
+
+    public Task<CafeTableDto> AddManagerTableAsync(Guid cafeId, CreateTableRequest request, CancellationToken ct) =>
+        AddTableAsync(cafeId, request, ct);
+
+    public async Task<CafeUser> CreateStaffAsync(Guid? cafeId, string email, string displayName, string password, UserRole role, CancellationToken ct)
+    {
+        if (!Enum.IsDefined(role) || role == UserRole.Customer || (role == UserRole.Manager && !cafeId.HasValue) ||
+            (role == UserRole.SuperAdmin && cafeId.HasValue))
+            throw AppException.BadRequest("Role and cafe assignment are inconsistent.");
+        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(displayName) || string.IsNullOrWhiteSpace(password))
+            throw AppException.BadRequest("Email, display name, and password are required.");
+        email = email.Trim().ToLowerInvariant();
+        if (password.Length < 12)
+            throw AppException.BadRequest("Email and display name are required; staff passwords must be at least 12 characters.");
+        if (await db.Users.AnyAsync(x => x.Email == email, ct)) throw AppException.Conflict("An account with this email already exists.");
+        if (cafeId.HasValue && !await db.Cafes.AnyAsync(x => x.Id == cafeId, ct)) throw AppException.NotFound("Cafe not found.");
+        var user = new CafeUser { CafeId = cafeId, Email = email, DisplayName = displayName.Trim(), PasswordHash = passwords.Hash(password), Role = role };
+        db.Users.Add(user);
+        await db.SaveChangesAsync(ct);
+        return user;
+    }
+
+    public async Task<MenuCategory> AddCategoryAsync(Guid cafeId, CreateCategoryRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Name)) throw AppException.BadRequest("Category name is required.");
+        if (!await db.Cafes.AnyAsync(x => x.Id == cafeId, ct)) throw AppException.NotFound("Cafe not found.");
+        var category = new MenuCategory { CafeId = cafeId, Name = request.Name.Trim(), SortOrder = request.SortOrder };
+        db.Categories.Add(category);
+        await db.SaveChangesAsync(ct);
+        return category;
+    }
+
+    public async Task<MenuItem> AddMenuItemAsync(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Name) || request.Price < 0) throw AppException.BadRequest("Item name and a non-negative price are required.");
+        var category = await db.Categories.SingleOrDefaultAsync(x => x.Id == request.CategoryId && x.CafeId == cafeId, ct)
+            ?? throw AppException.BadRequest("Category does not belong to this cafe.");
+        var item = new MenuItem { CafeId = cafeId, CategoryId = category.Id, Name = request.Name.Trim(), Description = request.Description?.Trim(), Price = request.Price, ImageUrl = request.ImageUrl?.Trim(), IsAvailable = request.IsAvailable };
+        db.MenuItems.Add(item);
+        await db.SaveChangesAsync(ct);
+        return item;
+    }
+
+    public async Task<IReadOnlyList<OrderDto>> GetManagerQueueAsync(ClaimsPrincipal principal, OrderStatus? status, DateOnly? date, CancellationToken ct)
+    {
+        var cafeId = ReadGuidClaim(principal, "cafeId") ?? throw AppException.Forbidden();
+        var query = db.Orders.AsNoTracking().Include(x => x.Items).Where(x => x.CafeId == cafeId);
+        if (status.HasValue) query = query.Where(x => x.Status == status.Value);
+        if (date.HasValue)
+        {
+            var timeZoneId = await db.Cafes.AsNoTracking().Where(x => x.Id == cafeId).Select(x => x.TimeZone).SingleOrDefaultAsync(ct)
+                ?? throw AppException.Forbidden();
+            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+            var localStart = date.Value.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+            var start = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localStart, timeZone), TimeSpan.Zero);
+            var end = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localStart.AddDays(1), timeZone), TimeSpan.Zero);
+            query = query.Where(x => x.CreatedAt >= start && x.CreatedAt < end);
+        }
+        return (await query.OrderBy(x => x.CreatedAt).Take(200).ToListAsync(ct)).Select(order => Map(order)).ToList();
+    }
+
+    public async Task<OrderDto> UpdateOrderStatusAsync(Guid id, UpdateOrderStatusRequest request, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        if (!Enum.IsDefined(request.Status) || request.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed)
+            throw AppException.BadRequest("This status cannot be set by a manager.");
+        var cafeId = ReadGuidClaim(principal, "cafeId") ?? throw AppException.Forbidden();
+        var order = await db.Orders.Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == id && x.CafeId == cafeId, ct)
+            ?? throw AppException.NotFound("Order not found in your cafe.");
+        if (order.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed && request.Status != OrderStatus.Cancelled)
+            throw AppException.Conflict("Order status cannot advance until the payment provider confirms payment.");
+        order.Status = request.Status;
+        order.EstimatedReadyAt = request.EstimatedReadyAt?.ToUniversalTime();
+        order.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        var dto = Map(order);
+        await notifier.OrderUpdatedAsync(ToStatusUpdate(order), ct);
+        return dto;
+    }
+
+    public async Task<PaymentSessionDto> CreatePaymentAsync(Guid orderId, CreatePaymentRequest request, ClaimsPrincipal principal,
+        IPaymentGateway gateway, CancellationToken ct)
+    {
+        if (!Enum.IsDefined(request.Provider)) throw AppException.BadRequest("Unsupported payment provider.");
+        var order = await db.Orders.Include(x => x.Payments).SingleOrDefaultAsync(x => x.Id == orderId, ct)
+            ?? throw AppException.NotFound("Order not found.");
+        EnsureCanRead(order, principal);
+        if (order.Status is OrderStatus.Cancelled or OrderStatus.Completed) throw AppException.Conflict("This order cannot be paid.");
+        var cafe = await db.Cafes.AsNoTracking().SingleAsync(x => x.Id == order.CafeId, ct);
+        var payment = new PaymentRecord { OrderId = order.Id, Provider = request.Provider, Amount = order.Total, Currency = cafe.Currency };
+        order.Payments.Add(payment);
+        var session = await gateway.CreateSessionAsync(order, request.Provider, ct);
+        payment.ProviderSessionId = session.SessionId;
+        payment.CheckoutUrl = session.CheckoutUrl;
+        await db.SaveChangesAsync(ct);
+        return session;
+    }
+
+    public async Task ProcessWebhookAsync(PaymentProvider provider, string payload, CancellationToken ct)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(payload);
+        var root = document.RootElement;
+        string? reference = null;
+        bool? paid = null;
+        if (provider == PaymentProvider.Razorpay)
+        {
+            var entity = root.GetProperty("payload").GetProperty("payment").GetProperty("entity");
+            reference = entity.GetProperty("order_id").GetString();
+            paid = root.GetProperty("event").GetString() switch
+            {
+                "payment.captured" => true,
+                "payment.failed" => false,
+                _ => null
+            };
+        }
+        else
+        {
+            var eventType = root.GetProperty("type").GetString();
+            var session = root.GetProperty("data").GetProperty("object");
+            reference = session.GetProperty("id").GetString();
+            paid = eventType switch
+            {
+                "checkout.session.completed" when session.GetProperty("payment_status").GetString() == "paid" => true,
+                "checkout.session.async_payment_failed" => false,
+                _ => null
+            };
+        }
+        if (string.IsNullOrWhiteSpace(reference) || !paid.HasValue) return;
+        var payment = await db.Payments.Include(x => x.Order).ThenInclude(x => x.Items)
+            .SingleOrDefaultAsync(x => x.Provider == provider && x.ProviderSessionId == reference, ct);
+        if (payment is null) return;
+        payment.Status = paid.Value ? PaymentStatus.Paid : PaymentStatus.Failed;
+        if (paid.Value && payment.Order.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed)
+            payment.Order.Status = OrderStatus.Placed;
+        else if (payment.Order.Status == OrderStatus.PendingPayment) payment.Order.Status = OrderStatus.PaymentFailed;
+        payment.Order.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        await notifier.OrderUpdatedAsync(ToStatusUpdate(payment.Order), ct);
+    }
+
+    private static void EnsureCanRead(CafeOrder order, ClaimsPrincipal principal)
+    {
+        if (principal.IsInRole(nameof(UserRole.SuperAdmin))) return;
+        var cafe = ReadGuidClaim(principal, "cafeId");
+        if (principal.IsInRole(nameof(UserRole.Manager)) && cafe == order.CafeId) return;
+        var orderClaim = ReadGuidClaim(principal, "orderId");
+        if (principal.IsInRole("Guest") && orderClaim == order.Id) return;
+        var userId = ReadGuidClaim(principal, ClaimTypes.NameIdentifier, "sub");
+        if (userId.HasValue && order.CustomerUserId == userId) return;
+        throw AppException.Forbidden();
+    }
+
+    private static Guid? ReadGuidClaim(ClaimsPrincipal principal, params string[] names)
+    {
+        foreach (var name in names)
+            if (Guid.TryParse(principal.FindFirst(name)?.Value, out var value)) return value;
+        return null;
+    }
+    private static string CreateOrderNumber() => $"ORD{DateTimeOffset.UtcNow:yyMMddHHmmss}{Random.Shared.Next(1000, 9999)}";
+    private static OrderStatusChangedDto ToStatusUpdate(CafeOrder order) =>
+        new(order.Id, order.OrderNumber, order.CafeId, order.TableNumber, order.Status, order.EstimatedReadyAt, order.UpdatedAt);
+    private static string Slugify(string value) => string.Join('-', value.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        .Where(c => char.IsLetterOrDigit(c) || c == '-').Aggregate(new StringBuilder(), (builder, c) => builder.Append(c)).ToString().Trim('-');
+    private static void ValidateCafe(string name, string currency, string timeZone)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 160) throw AppException.BadRequest("Cafe name is required and must be at most 160 characters.");
+        if (string.IsNullOrWhiteSpace(currency) || currency.Length != 3 || !currency.All(char.IsLetter))
+            throw AppException.BadRequest("Currency must be a three-letter ISO code.");
+        try { TimeZoneInfo.FindSystemTimeZoneById(timeZone); }
+        catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException)
+        {
+            throw AppException.BadRequest("Unknown time zone.");
+        }
+    }
+    private static CafeSummary Summary(Cafe cafe) => new(cafe.Id, cafe.Slug, cafe.Name, cafe.Currency, cafe.TimeZone, cafe.IsActive);
+    private static CafeDetails Details(Cafe cafe) => new(cafe.Id, cafe.Id, cafe.Slug, cafe.Name, cafe.Currency, cafe.TimeZone, cafe.Description, cafe.LogoUrl, cafe.CoverImageUrl, cafe.PromotionalText, cafe.IsActive);
+    private static OrderDto Map(CafeOrder order, string? guestToken = null, DateTimeOffset? expires = null) =>
+        new(order.Id, order.OrderNumber, order.CafeId, order.TableNumber, order.Status, order.Subtotal, order.Total,
+            order.EstimatedReadyAt, order.CreatedAt, order.Items.Select(x => new OrderLineDto(x.MenuItemId, x.Name, x.Quantity, x.UnitPrice, x.LineTotal)).ToList(),
+            order.CustomerName, order.CustomerPhone, order.Notes, guestToken, expires);
+}

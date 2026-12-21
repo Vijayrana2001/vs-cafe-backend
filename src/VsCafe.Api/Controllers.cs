@@ -1,0 +1,172 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using VsCafe.Application;
+using VsCafe.Domain;
+
+namespace VsCafe.Api;
+
+[ApiController]
+[Route("api/v1/public/cafes/{cafeSlug}")]
+public sealed class PublicCafeController(CafeService cafes) : ControllerBase
+{
+    [HttpGet]
+    public Task<CafeDetails> GetCafe(string cafeSlug, CancellationToken ct) => cafes.GetCafeAsync(cafeSlug, ct);
+
+    [HttpGet("menu")]
+    public Task<MenuDto> GetMenu(string cafeSlug, CancellationToken ct) => cafes.GetMenuAsync(cafeSlug, ct);
+
+    [HttpGet("tables/{tableCode}")]
+    public Task<TableContext> GetTable(string cafeSlug, string tableCode, CancellationToken ct) => cafes.GetTableAsync(cafeSlug, tableCode, ct);
+
+    [HttpGet("help")]
+    public Task<CafeHelpResponse> GetHelp(string cafeSlug, CancellationToken ct) => cafes.GetHelpAsync(cafeSlug, ct);
+}
+
+[ApiController]
+[Route("api/v1/cafes/{cafeSlug}/orders")]
+public sealed class OrdersController(CafeService cafes, IPaymentGateway payments) : ControllerBase
+{
+    [AllowAnonymous]
+    [HttpPost]
+    public async Task<ActionResult<OrderDto>> Create(string cafeSlug, CreateOrderRequest request, CancellationToken ct)
+    {
+        var order = await cafes.CreateOrderAsync(cafeSlug, request, User, ct);
+        return Created($"/api/v1/orders/{order.Id}", order);
+    }
+
+    [AllowAnonymous]
+    [HttpGet("/api/v1/orders/{orderId:guid}")]
+    public Task<OrderDto> Get(Guid orderId, CancellationToken ct) => cafes.GetOrderAsync(orderId, User, ct);
+
+    [Authorize(Roles = "Customer")]
+    [HttpGet("/api/v1/me/orders")]
+    public Task<IReadOnlyList<OrderDto>> GetMine(CancellationToken ct) => cafes.GetMyOrdersAsync(User, ct);
+
+    [AllowAnonymous]
+    [HttpPost("/api/v1/orders/{orderId:guid}/payments")]
+    public Task<PaymentSessionDto> CreatePayment(Guid orderId, CreatePaymentRequest request, CancellationToken ct) =>
+        cafes.CreatePaymentAsync(orderId, request, User, payments, ct);
+}
+
+[ApiController]
+[Route("api/v1/auth")]
+public sealed class AuthenticationController(CafeService cafes) : ControllerBase
+{
+    [AllowAnonymous]
+    [HttpPost("register")]
+    public Task<LoginResponse> Register(CreateCustomerRequest request, CancellationToken ct) => cafes.RegisterCustomerAsync(request, ct);
+
+    [AllowAnonymous]
+    [HttpPost("login")]
+    public Task<LoginResponse> Login(LoginRequest request, CancellationToken ct) => cafes.LoginAsync(request, ct);
+}
+
+[ApiController]
+[Authorize(Roles = "Manager")]
+[Route("api/v1/manager")]
+public sealed class ManagerController(CafeService cafes) : ControllerBase
+{
+    [HttpGet("tables")]
+    public Task<IReadOnlyList<CafeTableDto>> GetTables(CancellationToken ct) =>
+        cafes.GetManagerTablesAsync(User, ct);
+
+    [HttpGet("orders")]
+    public Task<IReadOnlyList<OrderDto>> GetOrders([FromQuery] OrderStatus? status, [FromQuery] DateOnly? date, CancellationToken ct) =>
+        cafes.GetManagerQueueAsync(User, status, date, ct);
+
+    [HttpPatch("orders/{orderId:guid}/status")]
+    public Task<OrderDto> UpdateStatus(Guid orderId, UpdateOrderStatusRequest request, CancellationToken ct) =>
+        cafes.UpdateOrderStatusAsync(orderId, request, User, ct);
+
+    [HttpPost("tables")]
+    public Task<CafeTableDto> AddTable(CreateTableRequest request, CancellationToken ct) =>
+        cafes.AddManagerTableAsync(GetCafeId(), request, ct);
+
+    [HttpPost("categories")]
+    public Task<MenuCategory> AddCategory(CreateCategoryRequest request, CancellationToken ct) =>
+        cafes.AddCategoryAsync(GetCafeId(), request, ct);
+
+    [HttpPost("menu-items")]
+    public Task<MenuItem> AddMenuItem(CreateMenuItemRequest request, CancellationToken ct) =>
+        cafes.AddMenuItemAsync(GetCafeId(), request, ct);
+
+    [HttpPost("help")]
+    public Task<HelpArticle> AddHelpArticle(CreateHelpArticleRequest request, CancellationToken ct) =>
+        cafes.AddHelpArticleAsync(GetCafeId(), request, ct);
+
+    private Guid GetCafeId() => Guid.TryParse(User.FindFirstValue("cafeId"), out var id) ? id : throw AppException.Forbidden();
+}
+
+[ApiController]
+[Authorize(Roles = "SuperAdmin")]
+[Route("api/v1/admin")]
+public sealed class AdministrationController(CafeService cafes) : ControllerBase
+{
+    [HttpGet("cafes")]
+    public Task<IReadOnlyList<CafeSummary>> GetCafes(CancellationToken ct) => cafes.GetCafesAsync(ct);
+
+    [HttpPost("cafes")]
+    public async Task<ActionResult<CafeSummary>> CreateCafe(CreateCafeRequest request, CancellationToken ct)
+    {
+        var cafe = await cafes.CreateCafeAsync(request, ct);
+        return CreatedAtAction(nameof(GetSettings), new { cafeId = cafe.CafeId }, cafe);
+    }
+
+    [HttpGet("cafes/{cafeId:guid}/settings")]
+    public Task<CafeDetails> GetSettings(Guid cafeId, CancellationToken ct) => cafes.GetCafeSettingsAsync(cafeId, ct);
+
+    [HttpPut("cafes/{cafeId:guid}/settings")]
+    public Task<CafeDetails> UpdateSettings(Guid cafeId, UpdateCafeRequest request, CancellationToken ct) =>
+        cafes.UpdateCafeAsync(cafeId, request, ct);
+
+    [HttpPost("cafes/{cafeId:guid}/tables")]
+    public Task<CafeTableDto> AddTable(Guid cafeId, CreateTableRequest request, CancellationToken ct) =>
+        cafes.AddTableAsync(cafeId, request, ct);
+
+    [HttpGet("cafes/{cafeId:guid}/tables")]
+    public Task<IReadOnlyList<CafeTableDto>> GetTables(Guid cafeId, CancellationToken ct) =>
+        cafes.GetCafeTablesAsync(cafeId, ct);
+
+    [HttpPost("cafes/{cafeId:guid}/categories")]
+    public Task<MenuCategory> AddCategory(Guid cafeId, CreateCategoryRequest request, CancellationToken ct) =>
+        cafes.AddCategoryAsync(cafeId, request, ct);
+
+    [HttpPost("cafes/{cafeId:guid}/menu-items")]
+    public Task<MenuItem> AddMenuItem(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct) =>
+        cafes.AddMenuItemAsync(cafeId, request, ct);
+
+    [HttpPost("cafes/{cafeId:guid}/help")]
+    public Task<HelpArticle> AddHelpArticle(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct) =>
+        cafes.AddHelpArticleAsync(cafeId, request, ct);
+
+    [HttpPost("staff")]
+    public async Task<ActionResult<object>> CreateStaff(CreateStaffRequest request, CancellationToken ct)
+    {
+        var user = await cafes.CreateStaffAsync(request.CafeId, request.Email, request.DisplayName, request.Password, request.Role, ct);
+        return Created(string.Empty, new { user.Id, user.Email, user.DisplayName, Role = user.Role.ToString(), user.CafeId });
+    }
+}
+
+[ApiController]
+[Route("api/v1/webhooks")]
+public sealed class PaymentWebhookController(CafeService cafes, IPaymentGateway gateway) : ControllerBase
+{
+    [AllowAnonymous]
+    [HttpPost("razorpay")]
+    public Task<IActionResult> Razorpay(CancellationToken ct) => Receive(PaymentProvider.Razorpay, "X-Razorpay-Signature", ct);
+
+    [AllowAnonymous]
+    [HttpPost("stripe")]
+    public Task<IActionResult> Stripe(CancellationToken ct) => Receive(PaymentProvider.Stripe, "Stripe-Signature", ct);
+
+    private async Task<IActionResult> Receive(PaymentProvider provider, string header, CancellationToken ct)
+    {
+        using var reader = new StreamReader(Request.Body);
+        var body = await reader.ReadToEndAsync(ct);
+        var signature = Request.Headers[header].FirstOrDefault() ?? "";
+        if (!gateway.VerifyWebhook(provider, body, signature)) return Unauthorized();
+        await cafes.ProcessWebhookAsync(provider, body, ct);
+        return Ok();
+    }
+}
