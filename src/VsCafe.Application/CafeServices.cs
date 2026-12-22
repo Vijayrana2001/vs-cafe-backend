@@ -55,7 +55,7 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         return new CafeHelpResponse(cafe.Name, answers);
     }
 
-    public async Task<HelpArticle> AddHelpArticleAsync(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct)
+    public async Task<HelpArticleDto> AddHelpArticleAsync(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.Question) || string.IsNullOrWhiteSpace(request.Answer))
             throw AppException.BadRequest("Question and answer are required.");
@@ -63,7 +63,7 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         var article = new HelpArticle { CafeId = cafeId, Question = request.Question.Trim(), Answer = request.Answer.Trim(), IsPublished = request.IsPublished, SortOrder = request.SortOrder };
         db.HelpArticles.Add(article);
         await db.SaveChangesAsync(ct);
-        return article;
+        return new HelpArticleDto(article.Id, article.CafeId, article.Question, article.Answer, article.IsPublished, article.SortOrder);
     }
 
     public async Task<OrderDto> CreateOrderAsync(string slug, CreateOrderRequest request, ClaimsPrincipal principal, CancellationToken ct)
@@ -161,6 +161,12 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
     public async Task<IReadOnlyList<CafeSummary>> GetCafesAsync(CancellationToken ct) =>
         await db.Cafes.AsNoTracking().OrderBy(x => x.Name).Select(x => new CafeSummary(x.Id, x.Slug, x.Name, x.Currency, x.TimeZone, x.IsActive)).ToListAsync(ct);
 
+    public async Task<IReadOnlyList<CafeSummary>> GetPublicCafesAsync(CancellationToken ct) =>
+        await db.Cafes.AsNoTracking().Where(x => x.IsActive)
+            .OrderBy(x => x.Name)
+            .Select(x => new CafeSummary(x.Id, x.Slug, x.Name, x.Currency, x.TimeZone, x.IsActive))
+            .ToListAsync(ct);
+
     public async Task<CafeSummary> CreateCafeAsync(CreateCafeRequest request, CancellationToken ct)
     {
         ValidateCafe(request.Name, request.Currency, request.TimeZone);
@@ -248,17 +254,116 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         return user;
     }
 
-    public async Task<MenuCategory> AddCategoryAsync(Guid cafeId, CreateCategoryRequest request, CancellationToken ct)
+    public async Task<StaffAccountDto> SubmitStaffApplicationAsync(CreateStaffApplicationRequest request, CancellationToken ct)
+    {
+        if (!await db.Cafes.AsNoTracking().AnyAsync(x => x.Id == request.CafeId && x.IsActive, ct))
+            throw AppException.NotFound("Cafe not found.");
+        if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrWhiteSpace(request.DisplayName) ||
+            string.IsNullOrWhiteSpace(request.MobileNumber) || string.IsNullOrWhiteSpace(request.Password))
+            throw AppException.BadRequest("Email, display name, mobile number, and password are required.");
+        if (request.MobileNumber.Trim().Length > 32)
+            throw AppException.BadRequest("Mobile number must be at most 32 characters.");
+        if (request.Password.Length < 12)
+            throw AppException.BadRequest("Staff passwords must be at least 12 characters.");
+        var email = request.Email.Trim().ToLowerInvariant();
+        if (!System.Net.Mail.MailAddress.TryCreate(email, out _))
+            throw AppException.BadRequest("Enter a valid email address.");
+        if (await db.Users.AnyAsync(x => x.Email == email, ct))
+            throw AppException.Conflict("An account with this email already exists.");
+
+        var user = new CafeUser
+        {
+            CafeId = request.CafeId,
+            Email = email,
+            DisplayName = request.DisplayName.Trim(),
+            MobileNumber = request.MobileNumber.Trim(),
+            PasswordHash = passwords.Hash(request.Password),
+            Role = UserRole.Manager,
+            IsActive = false
+        };
+        db.Users.Add(user);
+        await db.SaveChangesAsync(ct);
+        return MapStaff(user);
+    }
+
+    public async Task<IReadOnlyList<StaffAccountDto>> GetStaffAsync(CancellationToken ct)
+    {
+        var users = await db.Users.AsNoTracking()
+            .Where(x => x.Role != UserRole.Customer)
+            .OrderBy(x => x.DisplayName).ThenBy(x => x.Email)
+            .ToListAsync(ct);
+        return users.Select(MapStaff).ToList();
+    }
+
+    public async Task<IReadOnlyList<StaffAccountDto>> GetPendingStaffAsync(CancellationToken ct)
+    {
+        var users = await db.Users.AsNoTracking()
+            .Where(x => x.Role != UserRole.Customer && !x.IsActive)
+            .OrderBy(x => x.DisplayName).ThenBy(x => x.Email)
+            .ToListAsync(ct);
+        return users.Select(MapStaff).ToList();
+    }
+
+    public async Task<StaffAccountDto> UpdateStaffAsync(Guid userId, UpdateStaffRequest request, CancellationToken ct)
+    {
+        if (!Enum.IsDefined(request.Role) || request.Role == UserRole.Customer)
+            throw AppException.BadRequest("Staff role must be Manager or Super Admin.");
+        if (request.Role == UserRole.Manager && !request.CafeId.HasValue)
+            throw AppException.BadRequest("Select a cafe before assigning Manager access.");
+        if (request.Role == UserRole.SuperAdmin && request.CafeId.HasValue)
+            throw AppException.BadRequest("A Super Admin cannot be assigned to a cafe.");
+        if (request.CafeId.HasValue && !await db.Cafes.AsNoTracking().AnyAsync(x => x.Id == request.CafeId.Value, ct))
+            throw AppException.NotFound("Cafe not found.");
+
+        var user = await db.Users.SingleOrDefaultAsync(x => x.Id == userId, ct)
+            ?? throw AppException.NotFound("Staff account not found.");
+        if (user.Role == UserRole.Customer)
+            throw AppException.BadRequest("Customer accounts are not staff accounts.");
+
+        var losingActiveSuperAdmin = user.Role == UserRole.SuperAdmin && user.IsActive &&
+                                     (request.Role != UserRole.SuperAdmin || !request.IsActive);
+        if (losingActiveSuperAdmin &&
+            !await db.Users.AsNoTracking().AnyAsync(x => x.Id != user.Id && x.Role == UserRole.SuperAdmin && x.IsActive, ct))
+            throw AppException.Conflict("At least one active Super Admin must remain.");
+
+        user.Role = request.Role;
+        user.CafeId = request.Role == UserRole.SuperAdmin ? null : request.CafeId;
+        user.IsActive = request.IsActive;
+        await db.SaveChangesAsync(ct);
+        return MapStaff(user);
+    }
+
+    public async Task<IReadOnlyList<AdminCategoryDto>> GetCafeCategoriesAsync(Guid cafeId, CancellationToken ct)
+    {
+        if (!await db.Cafes.AsNoTracking().AnyAsync(x => x.Id == cafeId, ct))
+            throw AppException.NotFound("Cafe not found.");
+        var categories = await db.Categories.AsNoTracking().Where(x => x.CafeId == cafeId)
+            .OrderBy(x => x.SortOrder).ThenBy(x => x.Name)
+            .ToListAsync(ct);
+        return categories.Select(x => new AdminCategoryDto(x.Id, x.Name, x.SortOrder)).ToList();
+    }
+
+    public async Task<IReadOnlyList<AdminMenuItemDto>> GetCafeMenuItemsAsync(Guid cafeId, CancellationToken ct)
+    {
+        if (!await db.Cafes.AsNoTracking().AnyAsync(x => x.Id == cafeId, ct))
+            throw AppException.NotFound("Cafe not found.");
+        var items = await db.MenuItems.AsNoTracking().Where(x => x.CafeId == cafeId)
+            .OrderBy(x => x.Name)
+            .ToListAsync(ct);
+        return items.Select(x => new AdminMenuItemDto(x.Id, x.CategoryId, x.Name, x.Description, x.Price, x.ImageUrl, x.IsAvailable)).ToList();
+    }
+
+    public async Task<AdminCategoryDto> AddCategoryAsync(Guid cafeId, CreateCategoryRequest request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.Name)) throw AppException.BadRequest("Category name is required.");
         if (!await db.Cafes.AnyAsync(x => x.Id == cafeId, ct)) throw AppException.NotFound("Cafe not found.");
         var category = new MenuCategory { CafeId = cafeId, Name = request.Name.Trim(), SortOrder = request.SortOrder };
         db.Categories.Add(category);
         await db.SaveChangesAsync(ct);
-        return category;
+        return new AdminCategoryDto(category.Id, category.Name, category.SortOrder);
     }
 
-    public async Task<MenuItem> AddMenuItemAsync(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct)
+    public async Task<AdminMenuItemDto> AddMenuItemAsync(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.Name) || request.Price < 0) throw AppException.BadRequest("Item name and a non-negative price are required.");
         var category = await db.Categories.SingleOrDefaultAsync(x => x.Id == request.CategoryId && x.CafeId == cafeId, ct)
@@ -266,7 +371,7 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         var item = new MenuItem { CafeId = cafeId, CategoryId = category.Id, Name = request.Name.Trim(), Description = request.Description?.Trim(), Price = request.Price, ImageUrl = request.ImageUrl?.Trim(), IsAvailable = request.IsAvailable };
         db.MenuItems.Add(item);
         await db.SaveChangesAsync(ct);
-        return item;
+        return new AdminMenuItemDto(item.Id, item.CategoryId, item.Name, item.Description, item.Price, item.ImageUrl, item.IsAvailable);
     }
 
     public async Task<IReadOnlyList<OrderDto>> GetManagerQueueAsync(ClaimsPrincipal principal, OrderStatus? status, DateOnly? date, CancellationToken ct)
@@ -400,6 +505,8 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         }
     }
     private static CafeSummary Summary(Cafe cafe) => new(cafe.Id, cafe.Slug, cafe.Name, cafe.Currency, cafe.TimeZone, cafe.IsActive);
+    private static StaffAccountDto MapStaff(CafeUser user) =>
+        new(user.Id, user.Email, user.DisplayName, user.MobileNumber, user.Role, user.CafeId, user.IsActive);
     private static CafeDetails Details(Cafe cafe) => new(cafe.Id, cafe.Id, cafe.Slug, cafe.Name, cafe.Currency, cafe.TimeZone, cafe.Description, cafe.LogoUrl, cafe.CoverImageUrl, cafe.PromotionalText, cafe.IsActive);
     private static OrderDto Map(CafeOrder order, string? guestToken = null, DateTimeOffset? expires = null) =>
         new(order.Id, order.OrderNumber, order.CafeId, order.TableNumber, order.Status, order.Subtotal, order.Total,

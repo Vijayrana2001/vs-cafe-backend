@@ -24,6 +24,14 @@ public sealed class PublicCafeController(CafeService cafes) : ControllerBase
 }
 
 [ApiController]
+[Route("api/v1/public/cafes")]
+public sealed class PublicCafeCatalogController(CafeService cafes) : ControllerBase
+{
+    [HttpGet]
+    public Task<IReadOnlyList<CafeSummary>> GetCafes(CancellationToken ct) => cafes.GetPublicCafesAsync(ct);
+}
+
+[ApiController]
 [Route("api/v1/cafes/{cafeSlug}/orders")]
 public sealed class OrdersController(CafeService cafes, IPaymentGateway payments) : ControllerBase
 {
@@ -60,6 +68,11 @@ public sealed class AuthenticationController(CafeService cafes) : ControllerBase
     [AllowAnonymous]
     [HttpPost("login")]
     public Task<LoginResponse> Login(LoginRequest request, CancellationToken ct) => cafes.LoginAsync(request, ct);
+
+    [AllowAnonymous]
+    [HttpPost("staff-applications")]
+    public Task<StaffAccountDto> SubmitStaffApplication(CreateStaffApplicationRequest request, CancellationToken ct) =>
+        cafes.SubmitStaffApplicationAsync(request, ct);
 }
 
 [ApiController]
@@ -84,15 +97,15 @@ public sealed class ManagerController(CafeService cafes) : ControllerBase
         cafes.AddManagerTableAsync(GetCafeId(), request, ct);
 
     [HttpPost("categories")]
-    public Task<MenuCategory> AddCategory(CreateCategoryRequest request, CancellationToken ct) =>
+    public Task<AdminCategoryDto> AddCategory(CreateCategoryRequest request, CancellationToken ct) =>
         cafes.AddCategoryAsync(GetCafeId(), request, ct);
 
     [HttpPost("menu-items")]
-    public Task<MenuItem> AddMenuItem(CreateMenuItemRequest request, CancellationToken ct) =>
+    public Task<AdminMenuItemDto> AddMenuItem(CreateMenuItemRequest request, CancellationToken ct) =>
         cafes.AddMenuItemAsync(GetCafeId(), request, ct);
 
     [HttpPost("help")]
-    public Task<HelpArticle> AddHelpArticle(CreateHelpArticleRequest request, CancellationToken ct) =>
+    public Task<HelpArticleDto> AddHelpArticle(CreateHelpArticleRequest request, CancellationToken ct) =>
         cafes.AddHelpArticleAsync(GetCafeId(), request, ct);
 
     private Guid GetCafeId() => Guid.TryParse(User.FindFirstValue("cafeId"), out var id) ? id : throw AppException.Forbidden();
@@ -129,15 +142,23 @@ public sealed class AdministrationController(CafeService cafes) : ControllerBase
         cafes.GetCafeTablesAsync(cafeId, ct);
 
     [HttpPost("cafes/{cafeId:guid}/categories")]
-    public Task<MenuCategory> AddCategory(Guid cafeId, CreateCategoryRequest request, CancellationToken ct) =>
+    public Task<AdminCategoryDto> AddCategory(Guid cafeId, CreateCategoryRequest request, CancellationToken ct) =>
         cafes.AddCategoryAsync(cafeId, request, ct);
 
+    [HttpGet("cafes/{cafeId:guid}/categories")]
+    public Task<IReadOnlyList<AdminCategoryDto>> GetCategories(Guid cafeId, CancellationToken ct) =>
+        cafes.GetCafeCategoriesAsync(cafeId, ct);
+
     [HttpPost("cafes/{cafeId:guid}/menu-items")]
-    public Task<MenuItem> AddMenuItem(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct) =>
+    public Task<AdminMenuItemDto> AddMenuItem(Guid cafeId, CreateMenuItemRequest request, CancellationToken ct) =>
         cafes.AddMenuItemAsync(cafeId, request, ct);
 
+    [HttpGet("cafes/{cafeId:guid}/menu-items")]
+    public Task<IReadOnlyList<AdminMenuItemDto>> GetMenuItems(Guid cafeId, CancellationToken ct) =>
+        cafes.GetCafeMenuItemsAsync(cafeId, ct);
+
     [HttpPost("cafes/{cafeId:guid}/help")]
-    public Task<HelpArticle> AddHelpArticle(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct) =>
+    public Task<HelpArticleDto> AddHelpArticle(Guid cafeId, CreateHelpArticleRequest request, CancellationToken ct) =>
         cafes.AddHelpArticleAsync(cafeId, request, ct);
 
     [HttpPost("staff")]
@@ -146,6 +167,16 @@ public sealed class AdministrationController(CafeService cafes) : ControllerBase
         var user = await cafes.CreateStaffAsync(request.CafeId, request.Email, request.DisplayName, request.Password, request.Role, ct);
         return Created(string.Empty, new { user.Id, user.Email, user.DisplayName, Role = user.Role.ToString(), user.CafeId });
     }
+
+    [HttpGet("staff")]
+    public Task<IReadOnlyList<StaffAccountDto>> GetStaff(CancellationToken ct) => cafes.GetStaffAsync(ct);
+
+    [HttpGet("staff/pending")]
+    public Task<IReadOnlyList<StaffAccountDto>> GetPendingStaff(CancellationToken ct) => cafes.GetPendingStaffAsync(ct);
+
+    [HttpPatch("staff/{userId:guid}")]
+    public Task<StaffAccountDto> UpdateStaff(Guid userId, UpdateStaffRequest request, CancellationToken ct) =>
+        cafes.UpdateStaffAsync(userId, request, ct);
 }
 
 [ApiController]

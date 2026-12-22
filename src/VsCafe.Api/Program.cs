@@ -25,6 +25,7 @@ if (usesEphemeralDevelopmentSigningKey)
 await BootstrapSuperAdminAsync(app.Services, app.Configuration);
 
 app.UseMiddleware<ApiExceptionMiddleware>();
+app.UseStaticFiles();
 app.UseHttpsRedirection();
 app.UseCors("Frontend");
 app.UseAuthentication();

@@ -38,6 +38,7 @@ public sealed class CafeDbContext(DbContextOptions<CafeDbContext> options) : DbC
         model.Entity<MenuItem>().HasIndex(x => new { x.CafeId, x.CategoryId });
         model.Entity<CafeUser>().HasIndex(x => x.Email).IsUnique();
         model.Entity<CafeUser>().Property(x => x.Role).HasConversion<string>().HasMaxLength(32);
+        model.Entity<CafeUser>().Property(x => x.MobileNumber).HasMaxLength(32);
         model.Entity<CafeOrder>().HasIndex(x => new { x.CafeId, x.CreatedAt });
         model.Entity<CafeOrder>().HasIndex(x => new { x.CafeId, x.OrderNumber }).IsUnique();
         model.Entity<CafeOrder>().Property(x => x.Status).HasConversion<string>().HasMaxLength(32);

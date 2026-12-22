@@ -37,3 +37,12 @@ public sealed record OrderStatusChangedDto(Guid OrderId, string OrderNumber, Gui
     OrderStatus Status, DateTimeOffset? EstimatedReadyAt, DateTimeOffset UpdatedAt);
 public sealed record CafeHelpResponse(string CafeName, IReadOnlyList<HelpAnswer> Answers);
 public sealed record HelpAnswer(string Question, string Answer);
+public sealed record StaffAccountDto(Guid Id, string Email, string DisplayName, string? MobileNumber,
+    UserRole Role, Guid? CafeId, bool IsActive);
+public sealed record CreateStaffApplicationRequest(Guid CafeId, string Email, string DisplayName, string MobileNumber, string Password);
+public sealed record UpdateStaffRequest(UserRole Role, Guid? CafeId, bool IsActive);
+public sealed record AdminCategoryDto(Guid Id, string Name, int SortOrder);
+public sealed record AdminMenuItemDto(Guid Id, Guid CategoryId, string Name, string? Description,
+    decimal Price, string? ImageUrl, bool IsAvailable);
+public sealed record HelpArticleDto(Guid Id, Guid CafeId, string Question, string Answer,
+    bool IsPublished, int SortOrder);
