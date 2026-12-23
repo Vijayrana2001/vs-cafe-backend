@@ -127,6 +127,54 @@ DEALLOCATE cat_cursor;
 INSERT INTO MenuItems (Id, CafeId, CategoryId, Name, Description, Price, ImageUrl, IsAvailable)
 SELECT Id, @cafe, CategoryId, Name, Description, Price, NULL, 1 FROM @itemIds;
 
+UPDATE m
+SET ImageUrl = images.ImageUrl
+FROM MenuItems m
+JOIN (VALUES
+    (N'Americano',              '/images/americano.jpg'),
+    (N'Cappuccino',             '/images/cappuccino.jpg'),
+    (N'Espresso',               '/images/espresso.jpg'),
+    (N'Latte',                  '/images/latte.jpg'),
+    (N'Cold Coffee',            '/images/cold-coffee.jpg'),
+    (N'Frappe',                 '/images/frappe.jpg'),
+    (N'Iced Latte',             '/images/iced-latte.jpg'),
+    (N'Green Tea',              '/images/green-tea.jpg'),
+    (N'Lemon Tea',              '/images/lemon-tea.jpg'),
+    (N'Masala Tea',             '/images/masala-tea.jpg'),
+    (N'Chocolate Shake',        '/images/chocolate-shake.jpg'),
+    (N'Oreo Shake',             '/images/oreo-shake.jpg'),
+    (N'Strawberry Shake',       '/images/strawberry-shake.jpg'),
+    (N'Blue Lagoon',            '/images/blue-lagoon.jpg'),
+    (N'Mojito',                 '/images/mojito.jpg'),
+    (N'Virgin Mojito',          '/images/virgin-mojito.jpg'),
+    (N'Margherita',             '/images/pizza.jpg'),
+    (N'Farmhouse',              '/images/farmhouse.jpg'),
+    (N'Paneer Tikka',           '/images/paneer-tikka-pizza.jpg'),
+    (N'Alfredo',                '/images/alfredo.jpg'),
+    (N'Arrabbiata',             '/images/arrabbiata.jpg'),
+    (N'Pink Sauce',             '/images/pink-sauce.jpg'),
+    (N'Cheese Burger',          '/images/cheese-burger.jpg'),
+    (N'Chicken Burger',         '/images/chicken-burger.jpg'),
+    (N'Veg Burger',             '/images/veg-burger.jpg'),
+    (N'Club Sandwich',          '/images/club-sandwich.jpg'),
+    (N'Paneer Tikka Sandwich',  '/images/paneer-tikka-sandwich.jpg'),
+    (N'Veg Grilled',            '/images/veg-grilled.jpg'),
+    (N'French Fries',           '/images/french-fries.jpg'),
+    (N'Garlic Bread',           '/images/garlic-bread.jpg'),
+    (N'Nachos',                 '/images/nachos.jpg'),
+    (N'Brownie',                '/images/brownie.jpg'),
+    (N'Cheesecake',             '/images/cheesecake.jpg'),
+    (N'Waffles',                '/images/waffles.jpg'),
+    (N'Croissant',              '/images/croissant.jpg'),
+    (N'Donuts',                 '/images/donuts.jpg'),
+    (N'Muffins',                '/images/muffins.jpg'),
+    (N'Pastries',               '/images/pastries.jpg'),
+    (N'English Breakfast',      '/images/english-breakfast.jpg'),
+    (N'Omelette',               '/images/omelette.jpg'),
+    (N'Pancakes',               '/images/pancakes.jpg')
+) AS images(Name, ImageUrl) ON images.Name = m.Name
+WHERE m.CafeId = @cafe;
+
 -- ---------- Tables (QR ordering) ----------
 DECLARE @tbl TABLE (Number INT, Code NVARCHAR(80));
 INSERT INTO @tbl VALUES

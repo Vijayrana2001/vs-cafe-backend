@@ -34,4 +34,4 @@ Use the route/DTO tables in `README.md` as the contract. API base is the backend
 
 ## Operational configuration
 
-Use `ConnectionStrings:CafeDatabase` for SQL Server, `Jwt:SigningKey` (32 bytes minimum), `Cors:AllowedOrigins`, optional bootstrap credentials, and provider credentials/webhook secrets from environment variables or a secret store. Apply EF migrations explicitly before launching. The API publishes OpenAPI JSON at `/openapi/v1.json` in Development.
+Use `ConnectionStrings:CafeDatabase` for SQL Server, `Jwt:SigningKey` (32 bytes minimum), `Cors:AllowedOrigins`, optional bootstrap credentials, and provider credentials/webhook secrets from environment variables or a secret store. Apply EF migrations explicitly before launching. The API publishes Swagger UI at `/swagger` and OpenAPI JSON at `/openapi/v1.json` in Development.
