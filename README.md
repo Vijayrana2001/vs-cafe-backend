@@ -98,7 +98,8 @@ SignalR hub URL: `/hubs/orders`. Connect with the JWT bearer token (`accessToken
 
 | Method and route | Access | Contract |
 |---|---|---|
-| `POST /orders/{orderId}/payments` | Order owner, same-cafe Manager, or SuperAdmin | `{provider:"Razorpay"|"Stripe"}` -> `{provider,checkoutUrl,sessionId,publicKey,amount,currency}` |
+| `POST /public/orders/lookup` | Public (phone check) | `{orderNumber,phone}` -> Order DTO with an order-scoped `guestAccessToken`; phone digits are compared ignoring spacing and country code
+`POST /orders/{orderId}/payments` | Order owner, same-cafe Manager, or SuperAdmin | `{provider:"Razorpay"|"Stripe"}` -> `{provider,checkoutUrl,sessionId,publicKey,amount,currency}` |
 | `POST /webhooks/razorpay` | Provider signature | Verifies `X-Razorpay-Signature` |
 | `POST /webhooks/stripe` | Provider signature | Verifies `Stripe-Signature` |
 

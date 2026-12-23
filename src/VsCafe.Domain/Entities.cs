@@ -2,7 +2,8 @@ namespace VsCafe.Domain;
 
 public enum UserRole { Customer, Manager, SuperAdmin }
 public enum OrderStatus { PendingPayment, Placed, Preparing, Ready, Completed, Cancelled, PaymentFailed }
-public enum PaymentProvider { Razorpay, Stripe }
+public enum PaymentProvider { Razorpay, Stripe, Cash, Upi }
+public enum PaymentMethod { Cash, Upi }
 public enum PaymentStatus { Pending, Paid, Failed }
 
 public sealed class Cafe
@@ -113,6 +114,10 @@ public sealed class PaymentRecord
     public string? CheckoutUrl { get; set; }
     public decimal Amount { get; set; }
     public string Currency { get; set; } = "";
+    public string? TransactionReference { get; set; }
+    public Guid? CollectedByUserId { get; set; }
+    public DateTimeOffset? CollectedAt { get; set; }
+    public string? Note { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 

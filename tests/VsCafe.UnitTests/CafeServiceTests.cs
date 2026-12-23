@@ -51,6 +51,104 @@ public sealed class CafeServiceTests
     }
 
     [Fact]
+    public async Task Order_without_table_code_is_allowed_for_takeaway()
+    {
+        await using var db = CreateDatabase();
+        var cafe = new Cafe { Name = "Takeaway Cafe", Slug = "takeaway-cafe", Currency = "INR", TimeZone = "Asia/Kolkata" };
+        var table = new CafeTable { CafeId = cafe.Id, Cafe = cafe, Code = "T-01", Number = 1 };
+        var category = new MenuCategory { CafeId = cafe.Id, Cafe = cafe, Name = "Menu" };
+        var menuItem = new MenuItem { CafeId = cafe.Id, Cafe = cafe, CategoryId = category.Id, Category = category, Name = "Filter Coffee", Price = 80m };
+        db.AddRange(cafe, table, category, menuItem);
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var created = await service.CreateOrderAsync(cafe.Slug,
+            new CreateOrderRequest(null, "Walk-in Customer", null, [new OrderItemRequest(menuItem.Id, 1)], null),
+            new ClaimsPrincipal(new ClaimsIdentity()), CancellationToken.None);
+
+        Assert.Equal(0, created.TableNumber);
+        Assert.Null((await db.Orders.SingleAsync()).TableId);
+        Assert.False(string.IsNullOrWhiteSpace(created.GuestAccessToken));
+        Assert.Equal("T-01", Assert.Single(await service.GetActiveTablesAsync(cafe.Slug, CancellationToken.None)).Code);
+
+        table.IsActive = false;
+        await db.SaveChangesAsync();
+        Assert.Empty(await service.GetActiveTablesAsync(cafe.Slug, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Order_lookup_by_number_and_phone_issues_a_scoped_guest_token()
+    {
+        await using var db = CreateDatabase();
+        var cafe = new Cafe { Name = "Lookup Cafe", Slug = "lookup-cafe", Currency = "INR", TimeZone = "Asia/Kolkata" };
+        var category = new MenuCategory { CafeId = cafe.Id, Cafe = cafe, Name = "Menu" };
+        var menuItem = new MenuItem { CafeId = cafe.Id, Cafe = cafe, CategoryId = category.Id, Category = category, Name = "Latte", Price = 160m };
+        db.AddRange(cafe, category, menuItem);
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var created = await service.CreateOrderAsync(cafe.Slug,
+            new CreateOrderRequest(null, "Guest", "+91 70099 46011", [new OrderItemRequest(menuItem.Id, 1)], null),
+            new ClaimsPrincipal(new ClaimsIdentity()), CancellationToken.None);
+
+        var found = await service.LookupOrderAsync(created.OrderNumber.ToLowerInvariant(), "7009946011", CancellationToken.None);
+        Assert.Equal(created.Id, found.Id);
+        Assert.False(string.IsNullOrWhiteSpace(found.GuestAccessToken));
+
+        var guest = new ClaimsPrincipal(new ClaimsIdentity(
+        [
+            new Claim(ClaimTypes.Role, "Guest"),
+            new Claim("orderId", created.Id.ToString())
+        ], "test"));
+        Assert.Equal(created.Id, (await service.GetOrderAsync(created.Id, guest, CancellationToken.None)).Id);
+
+        var wrongPhone = await Assert.ThrowsAsync<AppException>(() =>
+            service.LookupOrderAsync(created.OrderNumber, "9999999999", CancellationToken.None));
+        Assert.Equal(404, wrongPhone.StatusCode);
+    }
+
+    [Fact]
+    public async Task Counter_payment_confirmation_requires_staff_role_and_records_audit()
+    {
+        await using var db = CreateDatabase();
+        var cafe = new Cafe { Name = "Counter Cafe", Slug = "counter-cafe", Currency = "INR", TimeZone = "Asia/Kolkata" };
+        var category = new MenuCategory { CafeId = cafe.Id, Cafe = cafe, Name = "Menu" };
+        var item = new MenuItem { CafeId = cafe.Id, Cafe = cafe, CategoryId = category.Id, Category = category, Name = "Cold Coffee", Price = 150m };
+        db.AddRange(cafe, category, item);
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+        var created = await service.CreateOrderAsync(cafe.Slug,
+            new CreateOrderRequest(null, "Walk-in", "7009946011", [new OrderItemRequest(item.Id, 1)], null),
+            new ClaimsPrincipal(new ClaimsIdentity()), CancellationToken.None);
+
+        var guest = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, "Guest"), new Claim("orderId", created.Id.ToString())], "test"));
+        await Assert.ThrowsAsync<AppException>(() => service.ConfirmCounterPaymentAsync(created.Id,
+            new ConfirmCounterPaymentRequest(PaymentMethod.Cash, null, null, null), guest, CancellationToken.None));
+
+        var manager = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.Role, "Manager"), new Claim("cafeId", cafe.Id.ToString()), new Claim("sub", Guid.NewGuid().ToString())], "test"));
+        var intent = await service.GetUpiIntentAsync(created.Id, manager, CancellationToken.None);
+        Assert.Contains("pa=vscafe%40upi", intent.UpiUri);
+        Assert.Contains("am=150.00", intent.UpiUri);
+
+        await Assert.ThrowsAsync<AppException>(() => service.ConfirmCounterPaymentAsync(created.Id,
+            new ConfirmCounterPaymentRequest(PaymentMethod.Upi, null, null, null), manager, CancellationToken.None));
+
+        var paid = await service.ConfirmCounterPaymentAsync(created.Id,
+            new ConfirmCounterPaymentRequest(PaymentMethod.Upi, null, "UTR123456789", "Counter UPI"), manager, CancellationToken.None);
+        Assert.Equal(OrderStatus.Placed, paid.Status);
+        var record = Assert.Single(db.Payments);
+        Assert.Equal(PaymentProvider.Upi, record.Provider);
+        Assert.Equal(PaymentStatus.Paid, record.Status);
+        Assert.Equal("UTR123456789", record.TransactionReference);
+        Assert.NotNull(record.CollectedByUserId);
+        Assert.NotNull(record.CollectedAt);
+
+        await Assert.ThrowsAsync<AppException>(() => service.ConfirmCounterPaymentAsync(created.Id,
+            new ConfirmCounterPaymentRequest(PaymentMethod.Cash, null, null, null), manager, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Public_catalog_has_no_fallback_when_cafe_is_missing()
     {
         await using var db = CreateDatabase();
@@ -69,7 +167,12 @@ public sealed class CafeServiceTests
     }
 
     private static CafeService CreateService(CafeDbContext db) =>
-        new(db, new TestTokenService(), new PasswordService(), new TestOrderNotifier());
+        new(db, new TestTokenService(), new PasswordService(), new TestOrderNotifier(),
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Payments:UpiVpa"] = "vscafe@upi",
+                ["Payments:UpiPayeeName"] = "VS Cafe"
+            }).Build());
 
     private sealed class TestTokenService : ITokenService
     {
