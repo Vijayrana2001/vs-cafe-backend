@@ -423,12 +423,17 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
 
     public async Task<IReadOnlyList<OrderDto>> GetManagerQueueAsync(ClaimsPrincipal principal, OrderStatus? status, DateOnly? date, CancellationToken ct)
     {
-        var cafeId = ReadGuidClaim(principal, "cafeId") ?? throw AppException.Forbidden();
-        var query = db.Orders.AsNoTracking().Include(x => x.Items).Where(x => x.CafeId == cafeId);
+        var isSuperAdmin = principal.IsInRole(nameof(UserRole.SuperAdmin));
+        var cafeId = ReadGuidClaim(principal, "cafeId");
+        if (!isSuperAdmin && cafeId is null) throw AppException.Forbidden();
+        var query = db.Orders.AsNoTracking().Include(x => x.Items).AsQueryable();
+        if (!isSuperAdmin) query = query.Where(x => x.CafeId == cafeId);
         if (status.HasValue) query = query.Where(x => x.Status == status.Value);
         if (date.HasValue)
         {
-            var timeZoneId = await db.Cafes.AsNoTracking().Where(x => x.Id == cafeId).Select(x => x.TimeZone).SingleOrDefaultAsync(ct)
+            var timeZoneId = await db.Cafes.AsNoTracking()
+                .Where(x => isSuperAdmin || x.Id == cafeId)
+                .Select(x => x.TimeZone).FirstOrDefaultAsync(ct)
                 ?? throw AppException.Forbidden();
             var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
             var localStart = date.Value.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
@@ -436,15 +441,19 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             var end = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localStart.AddDays(1), timeZone), TimeSpan.Zero);
             query = query.Where(x => x.CreatedAt >= start && x.CreatedAt < end);
         }
-        return (await query.OrderBy(x => x.CreatedAt).Take(200).ToListAsync(ct)).Select(order => Map(order)).ToList();
+        return (await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).Take(200).ToListAsync(ct))
+            .Select(order => Map(order)).ToList();
     }
 
     public async Task<OrderDto> UpdateOrderStatusAsync(Guid id, UpdateOrderStatusRequest request, ClaimsPrincipal principal, CancellationToken ct)
     {
         if (!Enum.IsDefined(request.Status) || request.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed)
             throw AppException.BadRequest("This status cannot be set by a manager.");
-        var cafeId = ReadGuidClaim(principal, "cafeId") ?? throw AppException.Forbidden();
-        var order = await db.Orders.Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == id && x.CafeId == cafeId, ct)
+        var isSuperAdmin = principal.IsInRole(nameof(UserRole.SuperAdmin));
+        var cafeId = ReadGuidClaim(principal, "cafeId");
+        if (!isSuperAdmin && cafeId is null) throw AppException.Forbidden();
+        var order = await db.Orders.Include(x => x.Items)
+            .SingleOrDefaultAsync(x => x.Id == id && (isSuperAdmin || x.CafeId == cafeId), ct)
             ?? throw AppException.NotFound("Order not found in your cafe.");
         if (order.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed && request.Status != OrderStatus.Cancelled)
             throw AppException.Conflict("Order status cannot advance until the payment provider confirms payment.");

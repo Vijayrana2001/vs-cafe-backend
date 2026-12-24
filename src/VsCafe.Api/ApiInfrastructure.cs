@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -61,7 +62,8 @@ public sealed class OrderHub(CafeDbContext db) : Hub
     public async Task JoinCafe(Guid cafeId)
     {
         var user = Context.User!;
-        if (!user.IsInRole("Manager") || !Guid.TryParse(user.FindFirstValue("cafeId"), out var managerCafe) || managerCafe != cafeId)
+        if (!user.IsInRole("SuperAdmin") &&
+            (!user.IsInRole("Manager") || !Guid.TryParse(user.FindFirstValue("cafeId"), out var managerCafe) || managerCafe != cafeId))
             throw new HubException("Not authorized for this cafe.");
         await Groups.AddToGroupAsync(Context.ConnectionId, $"cafe:{cafeId}");
     }
@@ -129,7 +131,8 @@ public static class ApiRegistration
             policy.AllowAnyHeader().AllowAnyMethod().AllowCredentials();
         }));
         services.AddAuthorization();
-        services.AddSignalR();
+        services.AddSignalR().AddJsonProtocol(options =>
+            options.PayloadSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
         services.AddScoped<CafeService>();
         services.AddScoped<IOrderNotifier, SignalROrderNotifier>();
         return services;

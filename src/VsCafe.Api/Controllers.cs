@@ -103,34 +103,41 @@ public sealed class AuthenticationController(CafeService cafes) : ControllerBase
 }
 
 [ApiController]
-[Authorize(Roles = "Manager")]
+[Authorize]
 [Route("api/v1/manager")]
 public sealed class ManagerController(CafeService cafes) : ControllerBase
 {
+    [Authorize(Roles = "Manager")]
     [HttpGet("tables")]
     public Task<IReadOnlyList<CafeTableDto>> GetTables(CancellationToken ct) =>
         cafes.GetManagerTablesAsync(User, ct);
 
+    [Authorize(Roles = "Manager,SuperAdmin")]
     [HttpGet("orders")]
     public Task<IReadOnlyList<OrderDto>> GetOrders([FromQuery] OrderStatus? status, [FromQuery] DateOnly? date, CancellationToken ct) =>
         cafes.GetManagerQueueAsync(User, status, date, ct);
 
+    [Authorize(Roles = "Manager,SuperAdmin")]
     [HttpPatch("orders/{orderId:guid}/status")]
     public Task<OrderDto> UpdateStatus(Guid orderId, UpdateOrderStatusRequest request, CancellationToken ct) =>
         cafes.UpdateOrderStatusAsync(orderId, request, User, ct);
 
+    [Authorize(Roles = "Manager")]
     [HttpPost("tables")]
     public Task<CafeTableDto> AddTable(CreateTableRequest request, CancellationToken ct) =>
         cafes.AddManagerTableAsync(GetCafeId(), request, ct);
 
+    [Authorize(Roles = "Manager")]
     [HttpPost("categories")]
     public Task<AdminCategoryDto> AddCategory(CreateCategoryRequest request, CancellationToken ct) =>
         cafes.AddCategoryAsync(GetCafeId(), request, ct);
 
+    [Authorize(Roles = "Manager")]
     [HttpPost("menu-items")]
     public Task<AdminMenuItemDto> AddMenuItem(CreateMenuItemRequest request, CancellationToken ct) =>
         cafes.AddMenuItemAsync(GetCafeId(), request, ct);
 
+    [Authorize(Roles = "Manager")]
     [HttpPost("help")]
     public Task<HelpArticleDto> AddHelpArticle(CreateHelpArticleRequest request, CancellationToken ct) =>
         cafes.AddHelpArticleAsync(GetCafeId(), request, ct);

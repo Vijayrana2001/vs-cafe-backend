@@ -108,6 +108,44 @@ public sealed class CafeServiceTests
     }
 
     [Fact]
+    public async Task Manager_queue_returns_latest_order_first_and_allows_super_admin()
+    {
+        await using var db = CreateDatabase();
+        var cafe = new Cafe { Name = "Queue Cafe", Slug = "queue-cafe", Currency = "INR", TimeZone = "Asia/Kolkata" };
+        var category = new MenuCategory { CafeId = cafe.Id, Cafe = cafe, Name = "Menu" };
+        var item = new MenuItem { CafeId = cafe.Id, Cafe = cafe, CategoryId = category.Id, Category = category, Name = "Coffee", Price = 100m };
+        db.AddRange(cafe, category, item);
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var older = await service.CreateOrderAsync(cafe.Slug,
+            new CreateOrderRequest(null, "First", null, [new OrderItemRequest(item.Id, 1)], null),
+            new ClaimsPrincipal(new ClaimsIdentity()), CancellationToken.None);
+        var newer = await service.CreateOrderAsync(cafe.Slug,
+            new CreateOrderRequest(null, "Second", null, [new OrderItemRequest(item.Id, 1)], null),
+            new ClaimsPrincipal(new ClaimsIdentity()), CancellationToken.None);
+        var dbOlder = await db.Orders.SingleAsync(x => x.Id == older.Id);
+        var dbNewer = await db.Orders.SingleAsync(x => x.Id == newer.Id);
+        dbOlder.CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+        dbNewer.CreatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+
+        var manager = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.Role, "Manager"), new Claim("cafeId", cafe.Id.ToString())], "test"));
+        var managerOrders = await service.GetManagerQueueAsync(manager, null, null, CancellationToken.None);
+        Assert.Equal(newer.Id, managerOrders[0].Id);
+        Assert.Equal(older.Id, managerOrders[1].Id);
+
+        var superAdmin = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, "SuperAdmin")], "test"));
+        var allOrders = await service.GetManagerQueueAsync(superAdmin, null, null, CancellationToken.None);
+        Assert.Equal(newer.Id, allOrders[0].Id);
+        Assert.Equal(2, allOrders.Count);
+
+        var customer = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, "Customer")], "test"));
+        await Assert.ThrowsAsync<AppException>(() => service.GetManagerQueueAsync(customer, null, null, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Counter_payment_confirmation_requires_staff_role_and_records_audit()
     {
         await using var db = CreateDatabase();
