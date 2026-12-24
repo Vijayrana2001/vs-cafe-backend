@@ -441,7 +441,8 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             var end = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localStart.AddDays(1), timeZone), TimeSpan.Zero);
             query = query.Where(x => x.CreatedAt >= start && x.CreatedAt < end);
         }
-        return (await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).Take(200).ToListAsync(ct))
+        var take = int.TryParse(configuration["Orders:QueueTake"], out var configured) && configured > 0 ? configured : 200;
+        return (await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).Take(take).ToListAsync(ct))
             .Select(order => Map(order)).ToList();
     }
 

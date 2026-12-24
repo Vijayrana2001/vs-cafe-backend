@@ -153,19 +153,23 @@ public static class DependencyInjection
 
 public sealed class PaymentGateway(HttpClient http, IConfiguration configuration) : IPaymentGateway
 {
+    private string DefaultCurrency => configuration["Payments:DefaultCurrency"] ?? "INR";
+
     public async Task<PaymentSessionDto> CreateSessionAsync(CafeOrder order, PaymentProvider provider, CancellationToken cancellationToken)
     {
+        var currency = order.Payments.FirstOrDefault()?.Currency ?? DefaultCurrency;
         if (provider == PaymentProvider.Razorpay)
         {
             var key = Required("Razorpay:KeyId");
             var secret = Required("Razorpay:KeySecret");
-            using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.razorpay.com/v1/orders");
+            var url = configuration["Razorpay:ApiBaseUrl"] ?? "https://api.razorpay.com/v1/orders";
+            using var request = new HttpRequestMessage(HttpMethod.Post, url);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic",
                 Convert.ToBase64String(Encoding.UTF8.GetBytes($"{key}:{secret}")));
             request.Content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
-                ["amount"] = ToMinorUnits(order.Total, order.Payments.FirstOrDefault()?.Currency ?? "INR").ToString(),
-                ["currency"] = order.Payments.FirstOrDefault()?.Currency ?? "INR",
+                ["amount"] = ToMinorUnits(order.Total, currency).ToString(),
+                ["currency"] = currency,
                 ["receipt"] = order.OrderNumber,
                 ["notes[orderId]"] = order.Id.ToString()
             });
@@ -173,31 +177,31 @@ public sealed class PaymentGateway(HttpClient http, IConfiguration configuration
             if (!response.IsSuccessStatusCode) throw new AppException(502, "Razorpay did not accept the checkout request.");
             using var json = await System.Text.Json.JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
             var id = json.RootElement.GetProperty("id").GetString()!;
-            var currency = json.RootElement.GetProperty("currency").GetString()!;
-            return new PaymentSessionDto(provider, null, id, key, ToMinorUnits(order.Total, currency), currency);
+            var razorpayCurrency = json.RootElement.GetProperty("currency").GetString()!;
+            return new PaymentSessionDto(provider, null, id, key, ToMinorUnits(order.Total, razorpayCurrency), razorpayCurrency);
         }
 
         var stripeSecret = Required("Stripe:SecretKey");
-        using var stripeRequest = new HttpRequestMessage(HttpMethod.Post, "https://api.stripe.com/v1/checkout/sessions");
+        var stripeUrl = configuration["Stripe:ApiBaseUrl"] ?? "https://api.stripe.com/v1/checkout/sessions";
+        using var stripeRequest = new HttpRequestMessage(HttpMethod.Post, stripeUrl);
         stripeRequest.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", stripeSecret);
         stripeRequest.Content = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["mode"] = "payment",
-            ["success_url"] = Required("Stripe:SuccessUrl"),
-            ["cancel_url"] = Required("Stripe:CancelUrl"),
+            ["success_url"] = configuration["Stripe:SuccessUrl"] ?? Required("Payments:SuccessUrl"),
+            ["cancel_url"] = configuration["Stripe:CancelUrl"] ?? Required("Payments:CancelUrl"),
             ["client_reference_id"] = order.Id.ToString(),
             ["metadata[orderId]"] = order.Id.ToString(),
-            ["line_items[0][price_data][currency]"] = (order.Payments.FirstOrDefault()?.Currency ?? "INR").ToLowerInvariant(),
-            ["line_items[0][price_data][unit_amount]"] = ToMinorUnits(order.Total, order.Payments.FirstOrDefault()?.Currency ?? "INR").ToString(),
+            ["line_items[0][price_data][currency]"] = currency.ToLowerInvariant(),
+            ["line_items[0][price_data][unit_amount]"] = ToMinorUnits(order.Total, currency).ToString(),
             ["line_items[0][price_data][product_data][name]"] = $"Cafe order {order.OrderNumber}",
             ["line_items[0][quantity]"] = "1"
         });
         using var stripeResponse = await http.SendAsync(stripeRequest, cancellationToken);
         if (!stripeResponse.IsSuccessStatusCode) throw new AppException(502, "Stripe did not accept the checkout request.");
         using var stripeJson = await System.Text.Json.JsonDocument.ParseAsync(await stripeResponse.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
-        var stripeCurrency = order.Payments.FirstOrDefault()?.Currency ?? "INR";
         return new PaymentSessionDto(provider, stripeJson.RootElement.GetProperty("url").GetString(),
-            stripeJson.RootElement.GetProperty("id").GetString()!, null, ToMinorUnits(order.Total, stripeCurrency), stripeCurrency);
+            stripeJson.RootElement.GetProperty("id").GetString()!, null, ToMinorUnits(order.Total, currency), currency);
     }
 
     public bool VerifyWebhook(PaymentProvider provider, string payload, string signature)
@@ -212,8 +216,10 @@ public sealed class PaymentGateway(HttpClient http, IConfiguration configuration
             var timestamp = fields.FirstOrDefault(x => x.StartsWith("t=", StringComparison.Ordinal))?.Substring(2);
             signatures = fields.Where(x => x.StartsWith("v1=", StringComparison.Ordinal)).Select(x => x.Substring(3));
             if (!long.TryParse(timestamp, out var seconds)) return false;
+            var tolerance = int.TryParse(configuration["Payments:WebhookSignatureToleranceSeconds"], out var configured) && configured > 0
+                ? configured : 300;
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (seconds < now - 300 || seconds > now + 300) return false;
+            if (seconds < now - tolerance || seconds > now + tolerance) return false;
             payload = $"{timestamp}.{payload}";
         }
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
