@@ -25,7 +25,7 @@ dotnet ef database update --project src\VsCafe.Infrastructure --startup-project 
 dotnet run --project src\VsCafe.Api
 ```
 
-The API does not apply schema changes automatically at startup. OpenAPI JSON is available at `/openapi/v1.json` in Development.
+The API does not apply schema changes automatically at startup. In Development, Swagger UI is available at `/swagger` (spec at `/swagger/v1/swagger.json`), and OpenAPI JSON is also available at `/openapi/v1.json`.
 
 To provision the first Super Admin, set both `Bootstrap:SuperAdminEmail` and `Bootstrap:SuperAdminPassword` (at least 12 characters) through user-secrets or environment variables, then start the app after applying migrations. The optional bootstrap creates only that configured account in SQL; it does not create cafe/business records. Subsequent staff accounts are managed through the Super Admin API. Remove the bootstrap values after the first account is provisioned.
 
@@ -98,7 +98,8 @@ SignalR hub URL: `/hubs/orders`. Connect with the JWT bearer token (`accessToken
 
 | Method and route | Access | Contract |
 |---|---|---|
-| `POST /orders/{orderId}/payments` | Order owner, same-cafe Manager, or SuperAdmin | `{provider:"Razorpay"|"Stripe"}` -> `{provider,checkoutUrl,sessionId,publicKey,amount,currency}` |
+| `POST /public/orders/lookup` | Public (phone check) | `{orderNumber,phone}` -> Order DTO with an order-scoped `guestAccessToken`; phone digits are compared ignoring spacing and country code
+`POST /orders/{orderId}/payments` | Order owner, same-cafe Manager, or SuperAdmin | `{provider:"Razorpay"|"Stripe"}` -> `{provider,checkoutUrl,sessionId,publicKey,amount,currency}` |
 | `POST /webhooks/razorpay` | Provider signature | Verifies `X-Razorpay-Signature` |
 | `POST /webhooks/stripe` | Provider signature | Verifies `Stripe-Signature` |
 

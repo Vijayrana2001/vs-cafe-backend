@@ -16,6 +16,9 @@ public sealed class PublicCafeController(CafeService cafes) : ControllerBase
     [HttpGet("menu")]
     public Task<MenuDto> GetMenu(string cafeSlug, CancellationToken ct) => cafes.GetMenuAsync(cafeSlug, ct);
 
+    [HttpGet("tables")]
+    public Task<IReadOnlyList<PublicTableDto>> GetTables(string cafeSlug, CancellationToken ct) => cafes.GetActiveTablesAsync(cafeSlug, ct);
+
     [HttpGet("tables/{tableCode}")]
     public Task<TableContext> GetTable(string cafeSlug, string tableCode, CancellationToken ct) => cafes.GetTableAsync(cafeSlug, tableCode, ct);
 
@@ -29,6 +32,30 @@ public sealed class PublicCafeCatalogController(CafeService cafes) : ControllerB
 {
     [HttpGet]
     public Task<IReadOnlyList<CafeSummary>> GetCafes(CancellationToken ct) => cafes.GetPublicCafesAsync(ct);
+}
+
+[ApiController]
+[Route("api/v1/manager/orders/{orderId:guid}/payments")]
+[Authorize(Roles = "Manager,SuperAdmin")]
+public sealed class CounterPaymentController(CafeService cafes) : ControllerBase
+{
+    [HttpGet("upi-intent")]
+    public Task<UpiPaymentIntentDto> GetUpiIntent(Guid orderId, CancellationToken ct) =>
+        cafes.GetUpiIntentAsync(orderId, User, ct);
+
+    [HttpPost("confirm")]
+    public Task<OrderDto> Confirm(Guid orderId, [FromBody] ConfirmCounterPaymentRequest request, CancellationToken ct) =>
+        cafes.ConfirmCounterPaymentAsync(orderId, request, User, ct);
+}
+
+[ApiController]
+[Route("api/v1/public/orders")]
+public sealed class PublicOrderLookupController(CafeService cafes) : ControllerBase
+{
+    [AllowAnonymous]
+    [HttpPost("lookup")]
+    public Task<OrderDto> Lookup([FromBody] OrderLookupRequest request, CancellationToken ct) =>
+        cafes.LookupOrderAsync(request.OrderNumber, request.Phone, ct);
 }
 
 [ApiController]

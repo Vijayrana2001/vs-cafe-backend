@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using VsCafe.Domain;
 
 namespace VsCafe.Application;
@@ -15,7 +16,7 @@ public sealed class AppException(int statusCode, string message) : Exception(mes
     public static AppException Unauthorized(string message = "Invalid credentials.") => new(401, message);
 }
 
-public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswordService passwords, IOrderNotifier notifier)
+public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswordService passwords, IOrderNotifier notifier, IConfiguration configuration)
 {
     public async Task<CafeDetails> GetCafeAsync(string slug, CancellationToken ct)
     {
@@ -43,6 +44,17 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             .SingleOrDefaultAsync(x => x.Code == tableCode && x.IsActive && x.Cafe.Slug == slug && x.Cafe.IsActive, ct)
             ?? throw AppException.NotFound("Cafe table not found.");
         return new TableContext(table.CafeId, slug, table.Code, table.Number);
+    }
+
+    public async Task<IReadOnlyList<PublicTableDto>> GetActiveTablesAsync(string slug, CancellationToken ct)
+    {
+        var cafe = await db.Cafes.AsNoTracking().SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
+            ?? throw AppException.NotFound("Cafe not found.");
+        return await db.Tables.AsNoTracking()
+            .Where(x => x.CafeId == cafe.Id && x.IsActive)
+            .OrderBy(x => x.Number).ThenBy(x => x.Code)
+            .Select(x => new PublicTableDto(x.Code, x.Number))
+            .ToListAsync(ct);
     }
 
     public async Task<CafeHelpResponse> GetHelpAsync(string slug, CancellationToken ct)
@@ -74,8 +86,13 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             throw AppException.BadRequest("An order must contain 1-50 items, each with a quantity from 1 to 99.");
         var cafe = await db.Cafes.SingleOrDefaultAsync(x => x.Slug == slug && x.IsActive, ct)
             ?? throw AppException.NotFound("Cafe not found.");
-        var table = await db.Tables.SingleOrDefaultAsync(x => x.CafeId == cafe.Id && x.Code == request.TableCode && x.IsActive, ct)
-            ?? throw AppException.BadRequest("The table code is invalid for this cafe.");
+        CafeTable? table = null;
+        var tableCode = request.TableCode?.Trim();
+        if (!string.IsNullOrEmpty(tableCode))
+        {
+            table = await db.Tables.SingleOrDefaultAsync(x => x.CafeId == cafe.Id && x.Code == tableCode && x.IsActive, ct)
+                ?? throw AppException.BadRequest("The table code is invalid for this cafe.");
+        }
         var itemIds = request.Items.Select(x => x.MenuItemId).Distinct().ToList();
         var menuItems = await db.MenuItems.AsNoTracking().Where(x => x.CafeId == cafe.Id && itemIds.Contains(x.Id) && x.IsAvailable).ToDictionaryAsync(x => x.Id, ct);
         if (menuItems.Count != itemIds.Count) throw AppException.BadRequest("One or more items are unavailable.");
@@ -87,7 +104,7 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         }).ToList();
         var order = new CafeOrder
         {
-            CafeId = cafe.Id, TableId = table.Id, TableNumber = table.Number, CustomerName = request.CustomerName.Trim(),
+            CafeId = cafe.Id, TableId = table?.Id, TableNumber = table?.Number ?? 0, CustomerName = request.CustomerName.Trim(),
             CustomerPhone = request.CustomerPhone?.Trim(), OrderNumber = CreateOrderNumber(), Notes = request.Notes?.Trim(),
             Subtotal = lines.Sum(x => x.LineTotal), Total = lines.Sum(x => x.LineTotal), Items = lines
         };
@@ -116,6 +133,36 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             ?? throw AppException.NotFound("Order not found.");
         EnsureCanRead(order, principal);
         return Map(order);
+    }
+
+    public async Task<OrderDto> LookupOrderAsync(string orderNumber, string phone, CancellationToken ct)
+    {
+        var normalizedNumber = orderNumber?.Trim().ToUpperInvariant() ?? "";
+        var normalizedPhone = NormalizePhone(phone);
+        if (normalizedNumber.Length < 6 || normalizedPhone.Length < 6)
+            throw AppException.BadRequest("Enter your order number and the phone number used at checkout.");
+
+        var order = await db.Orders.AsNoTracking().Include(x => x.Items)
+            .SingleOrDefaultAsync(x => x.OrderNumber == normalizedNumber, ct)
+            ?? throw AppException.NotFound("We could not find an order with those details.");
+        if (!PhoneMatches(order.CustomerPhone, normalizedPhone))
+            throw AppException.NotFound("We could not find an order with those details.");
+
+        var guest = tokens.CreateGuestToken(order.CafeId, order.Id);
+        return Map(order, guest.Token, guest.ExpiresAt);
+    }
+
+    private static string NormalizePhone(string? value) =>
+        value is null ? "" : new string(value.Where(char.IsDigit).ToArray());
+
+    private static bool PhoneMatches(string? stored, string supplied)
+    {
+        var expected = NormalizePhone(stored);
+        var actual = NormalizePhone(supplied);
+        if (expected.Length < 6 || actual.Length < 6) return false;
+        if (expected == actual) return true;
+        return expected.Length >= 10 && actual.Length >= 10 &&
+            (expected.EndsWith(actual, StringComparison.Ordinal) || actual.EndsWith(expected, StringComparison.Ordinal));
     }
 
     public async Task<IReadOnlyList<OrderDto>> GetMyOrdersAsync(ClaimsPrincipal principal, CancellationToken ct)
@@ -413,7 +460,8 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
     public async Task<PaymentSessionDto> CreatePaymentAsync(Guid orderId, CreatePaymentRequest request, ClaimsPrincipal principal,
         IPaymentGateway gateway, CancellationToken ct)
     {
-        if (!Enum.IsDefined(request.Provider)) throw AppException.BadRequest("Unsupported payment provider.");
+        if (!Enum.IsDefined(request.Provider) || request.Provider is PaymentProvider.Cash or PaymentProvider.Upi)
+            throw AppException.BadRequest("Use the counter payment confirmation endpoint for cash and UPI.");
         var order = await db.Orders.Include(x => x.Payments).SingleOrDefaultAsync(x => x.Id == orderId, ct)
             ?? throw AppException.NotFound("Order not found.");
         EnsureCanRead(order, principal);
@@ -428,16 +476,86 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
         return session;
     }
 
+    public async Task<UpiPaymentIntentDto> GetUpiIntentAsync(Guid orderId, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        var vpa = configuration["Payments:UpiVpa"];
+        if (string.IsNullOrWhiteSpace(vpa)) throw new AppException(503, "Payments:UpiVpa is required to generate a UPI QR.");
+        var payeeName = configuration["Payments:UpiPayeeName"] ?? "Cafe";
+        var order = await EnsurePayableCounterOrderAsync(orderId, principal, ct);
+        var cafe = await db.Cafes.AsNoTracking().SingleAsync(x => x.Id == order.CafeId, ct);
+        var uri = $"upi://pay?pa={Uri.EscapeDataString(vpa)}&pn={Uri.EscapeDataString(payeeName)}" +
+                  $"&am={order.Total.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}" +
+                  $"&cu={Uri.EscapeDataString(cafe.Currency)}" +
+                  $"&tn={Uri.EscapeDataString($"Order {order.OrderNumber}")}";
+        return new UpiPaymentIntentDto(vpa, payeeName, uri, order.Total, cafe.Currency, order.OrderNumber);
+    }
+
+    public async Task<OrderDto> ConfirmCounterPaymentAsync(Guid orderId, ConfirmCounterPaymentRequest request,
+        ClaimsPrincipal principal, CancellationToken ct)
+    {
+        if (!Enum.IsDefined(request.Method)) throw AppException.BadRequest("Unsupported payment method.");
+        var order = await EnsurePayableCounterOrderAsync(orderId, principal, ct);
+        var cafe = await db.Cafes.AsNoTracking().SingleAsync(x => x.Id == order.CafeId, ct);
+        var amount = request.Amount ?? order.Total;
+        if (amount <= 0) throw AppException.BadRequest("Collected amount must be greater than zero.");
+        var note = request.Note?.Trim();
+        if (amount != order.Total && string.IsNullOrWhiteSpace(note))
+            throw AppException.BadRequest("Add a note when the collected amount differs from the order total.");
+        var reference = request.TransactionReference?.Trim();
+        if (request.Method == PaymentMethod.Upi && string.IsNullOrWhiteSpace(reference))
+            throw AppException.BadRequest("Enter the UPI transaction ID / UTR to confirm payment.");
+
+        var collectorId = ReadGuidClaim(principal, ClaimTypes.NameIdentifier, "sub");
+        db.Payments.Add(new PaymentRecord
+        {
+            OrderId = order.Id,
+            Provider = request.Method == PaymentMethod.Cash ? PaymentProvider.Cash : PaymentProvider.Upi,
+            Status = PaymentStatus.Paid,
+            Amount = amount,
+            Currency = cafe.Currency,
+            TransactionReference = reference,
+            CollectedByUserId = collectorId,
+            CollectedAt = DateTimeOffset.UtcNow,
+            Note = note
+        });
+        order.Status = OrderStatus.Placed;
+        order.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        var dto = Map(order);
+        await notifier.OrderUpdatedAsync(ToStatusUpdate(order), ct);
+        return dto;
+    }
+
+    private async Task<CafeOrder> EnsurePayableCounterOrderAsync(Guid orderId, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        var isSuperAdmin = principal.IsInRole(nameof(UserRole.SuperAdmin));
+        var managerCafe = ReadGuidClaim(principal, "cafeId");
+        if (!isSuperAdmin && (!principal.IsInRole(nameof(UserRole.Manager)) || managerCafe is null))
+            throw AppException.Forbidden("Only a Manager or Super Admin can collect counter payments.");
+
+        var order = await db.Orders.Include(x => x.Payments).SingleOrDefaultAsync(x => x.Id == orderId, ct)
+            ?? throw AppException.NotFound("Order not found.");
+        if (!isSuperAdmin && order.CafeId != managerCafe)
+            throw AppException.Forbidden("This order belongs to another cafe.");
+        if (order.Status is not (OrderStatus.PendingPayment or OrderStatus.PaymentFailed))
+            throw AppException.Conflict("This order is not waiting for payment.");
+        if (order.Payments.Any(x => x.Status == PaymentStatus.Paid))
+            throw AppException.Conflict("This order has already been paid.");
+        return order;
+    }
+
     public async Task ProcessWebhookAsync(PaymentProvider provider, string payload, CancellationToken ct)
     {
         using var document = System.Text.Json.JsonDocument.Parse(payload);
         var root = document.RootElement;
         string? reference = null;
+        string? transactionId = null;
         bool? paid = null;
         if (provider == PaymentProvider.Razorpay)
         {
             var entity = root.GetProperty("payload").GetProperty("payment").GetProperty("entity");
             reference = entity.GetProperty("order_id").GetString();
+            transactionId = entity.TryGetProperty("id", out var paymentId) ? paymentId.GetString() : null;
             paid = root.GetProperty("event").GetString() switch
             {
                 "payment.captured" => true,
@@ -450,6 +568,8 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             var eventType = root.GetProperty("type").GetString();
             var session = root.GetProperty("data").GetProperty("object");
             reference = session.GetProperty("id").GetString();
+            transactionId = session.TryGetProperty("payment_intent", out var intent) && intent.ValueKind == System.Text.Json.JsonValueKind.String
+                ? intent.GetString() : reference;
             paid = eventType switch
             {
                 "checkout.session.completed" when session.GetProperty("payment_status").GetString() == "paid" => true,
@@ -462,6 +582,7 @@ public sealed class CafeService(IAppDbContext db, ITokenService tokens, IPasswor
             .SingleOrDefaultAsync(x => x.Provider == provider && x.ProviderSessionId == reference, ct);
         if (payment is null) return;
         payment.Status = paid.Value ? PaymentStatus.Paid : PaymentStatus.Failed;
+        if (paid.Value) payment.TransactionReference = transactionId;
         if (paid.Value && payment.Order.Status is OrderStatus.PendingPayment or OrderStatus.PaymentFailed)
             payment.Order.Status = OrderStatus.Placed;
         else if (payment.Order.Status == OrderStatus.PendingPayment) payment.Order.Status = OrderStatus.PaymentFailed;
